@@ -69,7 +69,7 @@ jobs:
 
       - name: Create GitHub Issue on drift
         if: steps.drift.outputs.status == 'drift_detected'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const fs = require('fs');
