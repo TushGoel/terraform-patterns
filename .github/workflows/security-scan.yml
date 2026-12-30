@@ -40,7 +40,7 @@ jobs:
           # CKV_AWS_272: code signing is opt-in via lambda_code_signing_config_arn — requires a caller-managed AWS Signer pipeline
 
       - name: Upload SARIF results
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         if: always()
         with:
           sarif_file: results.sarif
