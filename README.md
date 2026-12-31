@@ -1,10 +1,10 @@
 # terraform-patterns
 
 ![CI](https://github.com/TushGoel/terraform-patterns/actions/workflows/terraform.yml/badge.svg)
-![Terraform](https://img.shields.io/badge/terraform-1.5%2B-purple)
+![Terraform](https://img.shields.io/badge/terraform-1.6%2B-purple)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-Production Terraform patterns — reusable modules, remote state with locking, directory-based environments, and CI/CD gates with manual approval for production. Includes AI/ML infrastructure patterns for SageMaker and Bedrock.
+Terraform patterns — reusable modules, remote state with locking, directory-based environments, and CI/CD gates with manual approval for production. Includes AI/ML infrastructure patterns for SageMaker and Bedrock.
 
 ---
 
@@ -13,7 +13,7 @@ Production Terraform patterns — reusable modules, remote state with locking, d
 | | |
 |---|---|
 | **Problem** | Ad-hoc infrastructure definitions aren't reusable. Local state means one engineer's laptop owns your infrastructure. No CI/CD gates means unapproved changes reach production. |
-| **Solution** | Composable modules with validated inputs, S3+DynamoDB remote state with locking, directory-based environment management, and a GitHub Actions pipeline with plan-on-PR and manual approval before prod apply. |
+| **Solution** | Composable modules with validated inputs, S3+DynamoDB remote state with locking, directory-based environment management, and a GitHub Actions pipeline with a dev plan on PR and manual approval before prod apply. |
 | **Impact** | Infrastructure is version-controlled, peer-reviewed, and auditable. Concurrent applies are serialized. Production changes require explicit human approval. |
 
 ---
@@ -91,15 +91,18 @@ variable "allowed_bedrock_model_arns" {
 ### 4. CI/CD Gate with Manual Approval
 
 ```yaml
-# Plan runs automatically on every PR — shows what will change
-# Apply to prod requires explicit manual approval in GitHub Environments
+# Dev plan on PR (posted as a PR comment); prod plan on merge to main;
+# prod apply waits for approval in the prod-apply GitHub Environment
 
 jobs:
-  plan-prod:       # Auto — shows the diff
-  apply-prod:      # Blocked until human approves in GitHub UI
-    environment: prod-apply   # ← manual approval gate
+  plan-dev:        # pull_request and push — posts the plan to the PR
+  plan-prod:       # push to main only — uploads the saved plan
+  apply-prod:      # applies that saved plan after a human approves
+    environment: prod-apply   # ← manual approval gate (configured in repo settings)
     needs: plan-prod
 ```
+
+All three jobs also require `AWS_DEPLOYMENT_ENABLED == 'true'` (see below); only `validate` (fmt, validate, `terraform test`) runs without it.
 
 **Why:** `terraform apply` without a plan review is how production outages happen. Plan on PR = peer-reviewable infrastructure changes. Manual approval gate = no unilateral prod changes.
 
@@ -122,8 +125,9 @@ module "ai_infra" {
     "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0"
   ]
 
-  # SageMaker endpoint with auto-scaling
+  # SageMaker endpoint with auto-scaling (created only when sagemaker_model_s3_uri is set)
   sagemaker_model_s3_uri    = "s3://my-bucket/models/my-model.tar.gz"
+  sagemaker_container_image = "123456789012.dkr.ecr.us-east-1.amazonaws.com/my-inference:latest"
   sagemaker_instance_type   = "ml.g4dn.xlarge"
   sagemaker_instance_count  = 1
   sagemaker_max_capacity    = 4
@@ -137,6 +141,8 @@ module "ai_infra" {
 }
 ```
 
+**Note:** the SageMaker role, model, endpoint config, endpoint and autoscaling all use `count = 0` when `sagemaker_model_s3_uri` is null (the default). Neither `environments/dev` nor `environments/prod` sets it, so as committed they create the Bedrock IAM and Parameter Store pieces but no endpoint.
+
 **Why auto-scaling:** Without it, a traffic spike causes latency degradation as requests queue. Auto-scaling on invocations/instance scales out before users notice.
 
 **Why Parameter Store for model config:** Terraform state is stored in S3 and may be read by many systems. Model system prompts, config values, and API settings belong in Parameter Store (SecureString), not state.
@@ -149,17 +155,17 @@ module "ai_infra" {
 terraform-patterns/
 ├── modules/
 │   ├── vpc/              # VPC, subnets, NAT gateway, route tables
-│   ├── iam/              # Least-privilege roles with validated conditions
+│   ├── iam/              # Least-privilege roles with validated conditions (not used by environments/)
 │   ├── storage/          # S3 with encryption, versioning, lifecycle rules
-│   ├── compute/          # Lambda (DLQ, reserved concurrency) + ECS Fargate (autoscaling)
+│   ├── compute/          # Lambda (DLQ, reserved concurrency) + ECS Fargate (autoscaling) (not used by environments/)
 │   └── ai_infra/         # SageMaker endpoint + Bedrock IAM + autoscaling + Parameter Store
 ├── environments/
-│   ├── dev/              # Dev: 2 AZs, no NAT gateway, no autoscaling, force_destroy=true
-│   └── prod/             # Prod: multi-AZ, autoscaling, NAT gateway enabled
+│   ├── dev/              # Dev: 2 AZs, no NAT gateway, SageMaker autoscaling off, force_destroy=true
+│   └── prod/             # Prod: 3 AZs, NAT gateway enabled, SageMaker autoscaling flag on (endpoint only if a model URI is set)
 ├── remote_state/         # Bootstrap S3 backend + DynamoDB lock table
 ├── tests/                # terraform test (v1.6+): vpc, storage, IAM assertions
 └── .github/workflows/
-    ├── terraform.yml     # Plan on PR, apply on merge, manual approval for prod
+    ├── terraform.yml     # Validate + test; dev plan on PR, prod plan on merge, approval before prod apply
     ├── security-scan.yml # Checkov + tfsec + Infracost cost estimation
     └── drift-detection.yml # Daily drift check → GitHub Issue on divergence
 ```
@@ -180,10 +186,10 @@ terraform-patterns/
 
 ### 6. Security Scanning (Checkov + tfsec)
 
-Every PR is scanned for misconfigurations before `terraform plan` runs:
-- **Checkov** — policy-as-code: catches IAM wildcards, unencrypted resources, public access
-- **tfsec** — static analysis: catches security anti-patterns in HCL
-- **Infracost** — cost estimation: posts monthly cost delta to every PR
+`security-scan.yml` is a separate workflow that runs on PRs and pushes to main, in parallel with `terraform.yml` (it does not gate the plan):
+- **Checkov** — policy-as-code: catches IAM wildcards, unencrypted resources, public access. Configured with `soft_fail_on: LOW,MEDIUM`; results uploaded as SARIF.
+- **tfsec** — static analysis: catches security anti-patterns in HCL. Runs with `soft_fail: true`, so it reports but never fails the job.
+- **Infracost** — on PRs, runs `infracost breakdown` for `environments/prod` and posts the total monthly estimate as a PR comment (not a diff against main). Needs an `INFRACOST_API_KEY` secret.
 
 ### 7. Drift Detection (Daily)
 
@@ -194,7 +200,7 @@ on:
     - cron: "0 6 * * *"
 ```
 
-If Terraform state diverges from actual infrastructure, a GitHub Issue is automatically created with the plan diff — before the next apply creates a conflict.
+If Terraform state diverges from actual infrastructure (`terraform plan -detailed-exitcode` exits 2), a GitHub Issue is created with the plan output and the job fails — before the next apply creates a conflict. Like the plan/apply jobs, it is gated on `AWS_DEPLOYMENT_ENABLED` and needs the `AWS_ROLE_ARN_PROD` secret and `PROJECT_NAME` variable wired up.
 
 ### 8. Infrastructure Tests
 

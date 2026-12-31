@@ -49,7 +49,8 @@ jobs:
             -detailed-exitcode \
             -out=drift-check.tfplan \
             2>&1 | tee plan_output.txt
-          echo "exit_code=$?" >> $GITHUB_OUTPUT
+          # $? here would be tee's status; PIPESTATUS[0] is terraform's
+          echo "exit_code=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
         continue-on-error: true
 
       - name: Parse drift result
