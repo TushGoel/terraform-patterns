@@ -60,6 +60,7 @@ jobs:
           soft_fail: true
           format: default
           additional_args: --exclude-downloaded-modules
+          github_token: ${{ github.token }}  # tfsec-action downloads tfsec via the GitHub API; unauthenticated calls get rate-limited
 
   cost-estimate:
     name: Infracost — Cost Estimation
