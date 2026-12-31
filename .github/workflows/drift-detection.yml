@@ -13,9 +13,16 @@ env:
   TF_VERSION: "1.16.0"
   AWS_REGION: "us-east-1"
 
+permissions:
+  contents: read
+
 jobs:
   detect-drift-prod:
     name: Detect Drift — Production
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
     runs-on: ubuntu-latest
     # Skips gracefully if no AWS account is wired up yet — see README for setup.
     if: ${{ vars.AWS_DEPLOYMENT_ENABLED == 'true' }}
